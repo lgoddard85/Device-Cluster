@@ -3,7 +3,7 @@ import { Play } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
-export type ActiveTab = 'cluster' | 'programs' | 'jobs' | 'pair' | 'node';
+export type ActiveTab = 'cluster' | 'programs' | 'benchmark' | 'jobs' | 'pair' | 'node';
 
 interface TopBarProps {
   activeTab: ActiveTab;
@@ -21,6 +21,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const navItems: Array<{ id: ActiveTab; label: string }> = [
     { id: 'cluster', label: 'Cluster' },
     { id: 'programs', label: 'Programs' },
+    { id: 'benchmark', label: 'Benchmark' },
     { id: 'jobs', label: runningJobCount > 0 ? `Jobs (${runningJobCount})` : 'Jobs' },
     { id: 'pair', label: 'Pair Devices' },
   ];

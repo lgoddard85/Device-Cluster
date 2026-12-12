@@ -1,4 +1,4 @@
-import type { DevicePlatform } from './types';
+import type { DevicePlatform } from './types.ts';
 
 export interface NodeCryptoIdentity {
   signingPublicJwk: JsonWebKey;
@@ -47,6 +47,10 @@ function fromBase64Url(str: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+function canonicalPublicJwk(jwk: JsonWebKey): { crv?: string; kty?: string; x?: string; y?: string } {
+  return { crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y };
+}
+
 export function canonicalBeaconString(payload: DiscoveryBeaconPayload): string {
   return JSON.stringify({
     nodeId: payload.nodeId,
@@ -54,6 +58,7 @@ export function canonicalBeaconString(payload: DiscoveryBeaconPayload): string {
     platform: payload.platform,
     cores: payload.cores,
     clusterId: payload.clusterId,
+    ecdhPublicJwk: canonicalPublicJwk(payload.ecdhPublicJwk),
     fingerprint: payload.fingerprint,
     autoApproveSameCluster: payload.autoApproveSameCluster,
     timestamp: payload.timestamp,
@@ -62,24 +67,32 @@ export function canonicalBeaconString(payload: DiscoveryBeaconPayload): string {
 
 export async function computeKeyFingerprint(jwk: JsonWebKey): Promise<string> {
   const subtle = getSubtle();
-  const canonical = JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y });
+  const canonical = JSON.stringify(canonicalPublicJwk(jwk));
   const digest = await subtle.digest('SHA-256', new TextEncoder().encode(canonical));
-  const bytes = new Uint8Array(digest).slice(0, 6);
+  const bytes = new Uint8Array(digest);
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
-    .join(':');
+    .join('');
 }
 
-export async function generateNodeIdentity(): Promise<NodeCryptoIdentity> {
+export function formatShortFingerprint(fingerprint: string): string {
+  const clean = fingerprint.replace(/[^A-Fa-f0-9]/g, '').toUpperCase().slice(0, 12);
+  return clean.match(/.{1,2}/g)?.join(':') ?? fingerprint;
+}
+
+export async function generateNodeIdentity(opts?: {
+  extractable?: boolean;
+}): Promise<NodeCryptoIdentity> {
   const subtle = getSubtle();
+  const extractable = opts?.extractable ?? false;
   const signingPair = await subtle.generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' },
-    true,
+    extractable,
     ['sign', 'verify'],
   );
   const ecdhPair = await subtle.generateKey(
     { name: 'ECDH', namedCurve: 'P-256' },
-    true,
+    extractable,
     ['deriveBits'],
   );
 

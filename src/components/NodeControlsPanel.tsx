@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Battery, BatteryCharging, Cpu, Lock, Unlock } from 'lucide-react';
-import type { ClusterNode, DevicePlatform, NodePowerMode } from '../shared/types';
+import { Battery, BatteryCharging, Cpu, Lock, ShieldAlert, Unlock } from 'lucide-react';
+import type { ClusterNode, DevicePlatform, NodePowerMode } from '../shared/types.ts';
 import { getPlatformLabel } from '../utils/deviceInfo';
 
 interface NodeControlsPanelProps {
@@ -9,15 +9,20 @@ interface NodeControlsPanelProps {
   hardwareCores: number;
   activeThreads: number;
   powerMode: NodePowerMode;
+  acceptsCustomCode: boolean;
   batteryLevel: number | null;
+  batterySupported: boolean;
   isCharging: boolean | null;
   wakeLockActive: boolean;
   wakeLockSupported: boolean;
-  connectionState: 'connecting' | 'connected' | 'reconnecting';
+  gpuAvailable: boolean;
+  isSecureContext: boolean;
+  connectionState: 'connecting' | 'connected' | 'reconnecting' | 'auth-required';
   selfNode: ClusterNode | null;
   onRename: (name: string) => void;
   onChangeThreads: (threads: number) => void;
   onChangePowerMode: (mode: NodePowerMode) => void;
+  onToggleCustomCode: (accepted: boolean) => void;
   onToggleWakeLock: () => void;
 }
 
@@ -27,15 +32,20 @@ export const NodeControlsPanel: React.FC<NodeControlsPanelProps> = ({
   hardwareCores,
   activeThreads,
   powerMode,
+  acceptsCustomCode,
   batteryLevel,
+  batterySupported,
   isCharging,
   wakeLockActive,
   wakeLockSupported,
+  gpuAvailable,
+  isSecureContext,
   connectionState,
   selfNode,
   onRename,
   onChangeThreads,
   onChangePowerMode,
+  onToggleCustomCode,
   onToggleWakeLock,
 }) => {
   const [draftName, setDraftName] = useState(deviceName);
@@ -71,14 +81,18 @@ export const NodeControlsPanel: React.FC<NodeControlsPanelProps> = ({
             className={
               connectionState === 'connected'
                 ? 'text-emerald-700 font-medium'
-                : 'text-amber-700 font-medium'
+                : connectionState === 'auth-required'
+                  ? 'text-red-700 font-medium'
+                  : 'text-amber-700 font-medium'
             }
           >
             {connectionState === 'connected'
               ? 'Connected'
-              : connectionState === 'connecting'
-                ? 'Connecting'
-                : 'Reconnecting'}
+              : connectionState === 'auth-required'
+                ? 'Token Needed'
+                : connectionState === 'connecting'
+                  ? 'Connecting'
+                  : 'Reconnecting'}
           </span>
         </p>
       </div>
@@ -143,7 +157,12 @@ export const NodeControlsPanel: React.FC<NodeControlsPanelProps> = ({
             );
           })}
         </div>
-        {powerMode === 'charging-only' && isCharging !== true && (
+        {powerMode === 'charging-only' && !batterySupported && (
+          <p className="text-xs text-amber-700">
+            Battery status is unavailable in this browser; Charging Only keeps this worker paused.
+          </p>
+        )}
+        {powerMode === 'charging-only' && batterySupported && isCharging !== true && (
           <p className="text-xs text-amber-700">
             Waiting for charger connection before accepting tasks.
           </p>
@@ -175,6 +194,32 @@ export const NodeControlsPanel: React.FC<NodeControlsPanelProps> = ({
         </p>
       </div>
 
+      {/* Custom Code Opt-in */}
+      <div className="border-t border-slate-200 pt-4">
+        <label className="flex items-start gap-2.5 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={acceptsCustomCode}
+            onChange={(e) => onToggleCustomCode(e.target.checked)}
+            className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer shrink-0"
+          />
+          <span className="space-y-0.5">
+            <span className="block text-xs font-medium text-slate-800">
+              Allow remote custom code on this device
+            </span>
+            <span className="block text-[11px] leading-relaxed text-slate-500">
+              Off by default. Built-in math kernels always run; enable only for trusted clusters to execute custom JavaScript kernels.
+            </span>
+          </span>
+        </label>
+        {acceptsCustomCode && (
+          <div className="mt-2 flex items-center gap-1.5 text-[11px] font-medium text-amber-700">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Worker accepts custom-js jobs in this cluster.</span>
+          </div>
+        )}
+      </div>
+
       {/* Battery & Screen Wake Lock */}
       <div className="space-y-2 border-t border-slate-200 pt-4">
         {batteryLevel !== null && (
@@ -202,6 +247,21 @@ export const NodeControlsPanel: React.FC<NodeControlsPanelProps> = ({
           </span>
           <span className="font-mono font-medium text-slate-900 tabular-nums">
             {selfNode?.completedChunks ?? 0}
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between text-xs text-slate-600">
+          <span>WebGPU Compute</span>
+          <span
+            className={`font-medium ${
+              gpuAvailable
+                ? 'text-emerald-700'
+                : !isSecureContext
+                  ? 'text-amber-700'
+                  : 'text-slate-500'
+            }`}
+          >
+            {gpuAvailable ? 'Available' : !isSecureContext ? 'Needs HTTPS' : 'Unavailable'}
           </span>
         </div>
 

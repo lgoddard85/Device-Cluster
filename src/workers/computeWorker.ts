@@ -3,10 +3,12 @@ import {
   executeMandelbrotTile,
   executeMonteCarloPiChunk,
   executePrimeChunk,
-} from '../shared/kernels';
-import type { WorkChunk } from '../shared/types';
+  uint8ToBase64,
+} from '../shared/kernels.ts';
+import type { WorkChunk } from '../shared/types.ts';
+import { executeWebGpuMatmulChunk } from './webgpuMatmul.ts';
 
-self.onmessage = (event: MessageEvent<WorkChunk>) => {
+self.onmessage = async (event: MessageEvent<WorkChunk>) => {
   const chunk = event.data;
   const start = performance.now();
 
@@ -24,7 +26,7 @@ self.onmessage = (event: MessageEvent<WorkChunk>) => {
         Number(chunk.payload.seed),
       );
     } else if (chunk.kind === 'mandelbrot-tiles') {
-      data = executeMandelbrotTile(
+      const tile = executeMandelbrotTile(
         Number(chunk.payload.tileCol),
         Number(chunk.payload.tileRow),
         Number(chunk.payload.tileSize),
@@ -32,12 +34,26 @@ self.onmessage = (event: MessageEvent<WorkChunk>) => {
         Number(chunk.payload.height),
         Number(chunk.payload.maxIter),
       );
+      data = {
+        tileCol: tile.tileCol,
+        tileRow: tile.tileRow,
+        pxWidth: tile.pxWidth,
+        pxHeight: tile.pxHeight,
+        rgbaBase64: uint8ToBase64(tile.rgba),
+      };
     } else if (chunk.kind === 'hash-search') {
       data = executeHashSearchChunk(
         String(chunk.payload.prefixText),
         Number(chunk.payload.zeroCount),
         Number(chunk.payload.nonceStart),
         Number(chunk.payload.nonceEnd),
+      );
+    } else if (chunk.kind === 'webgpu-matmul') {
+      data = await executeWebGpuMatmulChunk(
+        Number(chunk.payload.N),
+        Number(chunk.payload.rowStart),
+        Number(chunk.payload.rowEnd),
+        Number(chunk.payload.seed),
       );
     } else if (chunk.kind === 'custom-js') {
       const code = chunk.customCode || '';
@@ -47,7 +63,17 @@ self.onmessage = (event: MessageEvent<WorkChunk>) => {
         'params',
         `"use strict";\n${code}\nif (typeof mapChunk !== 'function') { throw new Error('Custom program must define function mapChunk(chunkIndex, totalChunks, params)'); }\nreturn mapChunk(chunkIndex, totalChunks, params);`,
       );
-      data = runner(chunk.chunkIndex, chunk.totalChunks, chunk.payload);
+      const output = runner(chunk.chunkIndex, chunk.totalChunks, chunk.payload);
+      if (
+        output !== null &&
+        typeof output === 'object' &&
+        typeof (output as PromiseLike<unknown>).then === 'function'
+      ) {
+        throw new Error(
+          'mapChunk must return synchronously; async functions and Promises are not supported.',
+        );
+      }
+      data = output;
     } else {
       throw new Error(`Unsupported program kind: ${String(chunk.kind)}`);
     }
@@ -56,6 +82,7 @@ self.onmessage = (event: MessageEvent<WorkChunk>) => {
     self.postMessage({
       jobId: chunk.jobId,
       chunkIndex: chunk.chunkIndex,
+      assignmentId: chunk.assignmentId,
       durationMs,
       data,
     });
@@ -63,6 +90,7 @@ self.onmessage = (event: MessageEvent<WorkChunk>) => {
     self.postMessage({
       jobId: chunk.jobId,
       chunkIndex: chunk.chunkIndex,
+      assignmentId: chunk.assignmentId,
       error: err instanceof Error ? err.message : 'Worker execution failed',
     });
   }

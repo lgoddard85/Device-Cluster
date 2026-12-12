@@ -6,6 +6,10 @@ import type { ProgramKind } from '../shared/types';
 interface ProgramStudioProps {
   eligibleNodeCount: number;
   pooledThreads: number;
+  customCodeEligibleCount: number;
+  gpuEligibleCount: number;
+  localGpuAvailable: boolean;
+  isSecureContext: boolean;
   onSubmitJob: (
     kind: ProgramKind,
     title: string,
@@ -17,6 +21,10 @@ interface ProgramStudioProps {
 export const ProgramStudio: React.FC<ProgramStudioProps> = ({
   eligibleNodeCount,
   pooledThreads,
+  customCodeEligibleCount,
+  gpuEligibleCount,
+  localGpuAvailable,
+  isSecureContext,
   onSubmitJob,
 }) => {
   const [selectedKind, setSelectedKind] = useState<ProgramKind>('mandelbrot-tiles');
@@ -122,7 +130,7 @@ export const ProgramStudio: React.FC<ProgramStudioProps> = ({
       <div
         role="tablist"
         aria-label="Compute program presets"
-        className="grid grid-cols-2 gap-2 lg:grid-cols-5"
+        className="grid grid-cols-2 gap-2 lg:grid-cols-3"
       >
         {PROGRAM_PRESETS.map((preset) => {
           const isSelected = preset.kind === selectedKind;
@@ -168,16 +176,31 @@ export const ProgramStudio: React.FC<ProgramStudioProps> = ({
               >
                 {field.label}
               </label>
-              <input
-                id={`param-${selectedKind}-${field.key}`}
-                type={field.type}
-                min={field.min}
-                max={field.max}
-                step={field.type === 'number' ? 1 : undefined}
-                value={currentParams[field.key] ?? ''}
-                onChange={(e) => handleFieldChange(field.key, e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 tabular-nums focus:border-blue-600 focus:outline-none"
-              />
+              {field.options && field.options.length > 0 ? (
+                <select
+                  id={`param-${selectedKind}-${field.key}`}
+                  value={currentParams[field.key] ?? ''}
+                  onChange={(e) => handleFieldChange(field.key, e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 tabular-nums focus:border-blue-600 focus:outline-none"
+                >
+                  {field.options.map((opt) => (
+                    <option key={String(opt.value)} value={String(opt.value)}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  id={`param-${selectedKind}-${field.key}`}
+                  type={field.type}
+                  min={field.min}
+                  max={field.max}
+                  step={field.type === 'number' ? 1 : undefined}
+                  value={currentParams[field.key] ?? ''}
+                  onChange={(e) => handleFieldChange(field.key, e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 tabular-nums focus:border-blue-600 focus:outline-none"
+                />
+              )}
             </div>
           ))}
         </div>
@@ -221,6 +244,32 @@ export const ProgramStudio: React.FC<ProgramStudioProps> = ({
           <p className="text-sm text-amber-700">
             No devices are currently active. Your job will queue and begin immediately when a node resumes.
           </p>
+        )}
+
+        {selectedKind === 'custom-js' && customCodeEligibleCount === 0 && (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+            No connected device currently allows remote custom code. This job will stay queued until at least one device enables &ldquo;Allow remote custom code on this device&rdquo; in Device Worker controls.
+          </p>
+        )}
+
+        {selectedKind === 'webgpu-matmul' && (
+          <div className="space-y-2">
+            {!isSecureContext ? (
+              <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+                WebGPU needs a secure context (HTTPS) — this device can&apos;t use its GPU over plain <span className="font-mono">http://</span>. Open PocketGrid via <span className="font-mono">localhost</span> or HTTPS to use this device&apos;s GPU.
+              </p>
+            ) : !localGpuAvailable ? (
+              <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+                No WebGPU GPU adapter was detected on this device. Only connected cluster devices with WebGPU support will run chunks.
+              </p>
+            ) : null}
+
+            {gpuEligibleCount === 0 && (
+              <p role="status" className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                0 connected devices report WebGPU compute capability. Submitting now will fail immediately rather than falling back to CPU.
+              </p>
+            )}
+          </div>
         )}
 
         <div className="flex items-center justify-end border-t border-slate-200 pt-4">

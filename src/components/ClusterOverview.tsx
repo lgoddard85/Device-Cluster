@@ -1,7 +1,8 @@
 import React from 'react';
 import { Laptop, Monitor, Play, Plus, Smartphone, Trash2 } from 'lucide-react';
+import { MAX_LOCAL_SIMULATED_PEERS } from '../hooks/useClusterClient';
 import { isNodeEligibleForWork } from '../shared/scheduler';
-import type { ClusterNode, ComputeJob, DevicePlatform } from '../shared/types';
+import type { ClusterNode, ComputeJob, DevicePlatform } from '../shared/types.ts';
 import { getPlatformLabel } from '../utils/deviceInfo';
 
 interface ClusterOverviewProps {
@@ -39,9 +40,16 @@ export const ClusterOverview: React.FC<ClusterOverviewProps> = ({
   onSpawnLocalPeer,
   onRemoveLocalPeers,
 }) => {
-  const activeNodes = nodes.filter(isNodeEligibleForWork);
-  const pooledThreads = activeNodes.reduce((sum, n) => sum + n.activeThreads, 0);
-  const totalCores = nodes.reduce((sum, n) => sum + n.cores, 0);
+  const realNodes = nodes.filter((n) => !n.isLocalPeer);
+  const simulatedNodes = nodes.filter((n) => n.isLocalPeer);
+
+  const activeRealNodes = realNodes.filter((n) => isNodeEligibleForWork(n));
+  const activeSimNodes = simulatedNodes.filter((n) => isNodeEligibleForWork(n));
+
+  const realPooledThreads = activeRealNodes.reduce((sum, n) => sum + n.activeThreads, 0);
+  const simPooledThreads = activeSimNodes.reduce((sum, n) => sum + n.activeThreads, 0);
+  const realTotalCores = realNodes.reduce((sum, n) => sum + n.cores, 0);
+
   const completedChunks = nodes.reduce((sum, n) => sum + n.completedChunks, 0);
   const runningJobs = jobs.filter((j) => j.status === 'running' || j.status === 'queued');
   const latestJob = jobs[0] ?? null;
@@ -84,20 +92,22 @@ export const ClusterOverview: React.FC<ClusterOverviewProps> = ({
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <p className="text-xs font-medium text-slate-500">Connected Devices</p>
           <p className="mt-2 font-mono text-2xl font-semibold text-slate-900 tabular-nums" data-testid="metric-node-count">
-            {nodes.length}
+            {realNodes.length}
           </p>
           <p className="mt-1 text-xs text-slate-500 tabular-nums">
-            {activeNodes.length} ready for tasks
+            {activeRealNodes.length} ready
+            {simulatedNodes.length > 0 ? ` · +${simulatedNodes.length} simulated` : ''}
           </p>
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <p className="text-xs font-medium text-slate-500">Pooled Worker Threads</p>
           <p className="mt-2 font-mono text-2xl font-semibold text-slate-900 tabular-nums" data-testid="metric-thread-count">
-            {pooledThreads}
+            {realPooledThreads}
           </p>
           <p className="mt-1 text-xs text-slate-500 tabular-nums">
-            of {totalCores} hardware cores
+            of {realTotalCores} real cores
+            {simPooledThreads > 0 ? ` · +${simPooledThreads} sim` : ''}
           </p>
         </div>
 
@@ -130,23 +140,28 @@ export const ClusterOverview: React.FC<ClusterOverviewProps> = ({
               Connected Cluster Nodes
             </h2>
             <p className="text-xs text-slate-500">
-              Workloads automatically balance by active threads and measured throughput.
+              Workloads balance automatically by active threads and measured work throughput.
             </p>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={localPeerCount >= MAX_LOCAL_SIMULATED_PEERS}
               onClick={onSpawnLocalPeer}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Add Local Peer</span>
+              <span>
+                {localPeerCount >= MAX_LOCAL_SIMULATED_PEERS
+                  ? `Max ${MAX_LOCAL_SIMULATED_PEERS} Simulated`
+                  : 'Add Local Peer'}
+              </span>
             </button>
             {localPeerCount > 0 && (
               <button
                 type="button"
                 onClick={onRemoveLocalPeers}
-                aria-label="Remove local test peers"
+                aria-label="Remove local simulated peers"
                 className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 hover:border-red-200 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -183,11 +198,16 @@ export const ClusterOverview: React.FC<ClusterOverviewProps> = ({
                         <div className="flex items-center gap-3">
                           <PlatformIcon platform={node.platform} />
                           <div>
-                            <div className="font-medium text-slate-900">
-                              {node.name}
+                            <div className="flex flex-wrap items-center gap-2 font-medium text-slate-900">
+                              <span>{node.name}</span>
                               {isSelf && (
-                                <span className="ml-2 text-xs font-normal text-blue-600">
+                                <span className="text-xs font-normal text-blue-600">
                                   This device
+                                </span>
+                              )}
+                              {node.isLocalPeer && (
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
+                                  Simulated
                                 </span>
                               )}
                             </div>
@@ -197,6 +217,8 @@ export const ClusterOverview: React.FC<ClusterOverviewProps> = ({
                               {node.batteryLevel !== null
                                 ? ` · ${Math.round(node.batteryLevel * 100)}%${node.isCharging ? ' charging' : ''}`
                                 : ''}
+                              {node.gpuAvailable ? ' · WebGPU ready' : ''}
+                              {node.acceptsCustomCode ? ' · Custom JS enabled' : ''}
                             </div>
                           </div>
                         </div>

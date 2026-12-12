@@ -16,26 +16,45 @@ export interface MdnsDiscoveredService {
 }
 
 export interface MdnsStatus {
-  mode: 'multicast-active' | 'unicast-fallback';
+  mode: 'multicast-active' | 'beacon-only';
   serviceType: string;
   instanceName: string;
   localIp: string;
   port: number;
+  clusterId: string;
   peers: MdnsDiscoveredService[];
 }
 
 export function getPrimaryLanIpv4(): string {
   const nets = os.networkInterfaces();
+  const candidates: Array<{ name: string; address: string; score: number }> = [];
+
   for (const name of Object.keys(nets)) {
     const addrs = nets[name];
     if (!addrs) continue;
+    const lower = name.toLowerCase();
+    const isVirtual =
+      /^(docker|veth|br-|virbr|tun|tap|utun|wg|tailscale|zt|vboxnet|vmnet)/.test(lower);
+    const isPreferredNic = /^(en|eth|wl|wlan)/.test(lower);
+
     for (const addr of addrs) {
-      if (addr.family === 'IPv4' && !addr.internal) {
-        return addr.address;
-      }
+      if (addr.family !== 'IPv4' || addr.internal) continue;
+      let score = 0;
+      if (addr.address.startsWith('192.168.')) score += 40;
+      else if (addr.address.startsWith('10.')) score += 30;
+      else if (/^172\.(1[6-9]|2\d|3[01])\./.test(addr.address)) score += 20;
+      else if (addr.address.startsWith('169.254.')) score -= 25; // Link-local APIPA
+      else if (addr.address.startsWith('100.')) score -= 10; // CGNAT / Tailscale overlay
+
+      if (isPreferredNic) score += 25;
+      if (isVirtual) score -= 50;
+
+      candidates.push({ name, address: addr.address, score });
     }
   }
-  return '127.0.0.1';
+
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0]?.address ?? '127.0.0.1';
 }
 
 export function encodeDnsName(name: string): Buffer {
@@ -92,6 +111,28 @@ export function buildMdnsQueryPacket(serviceType = POCKETGRID_SERVICE_TYPE): Buf
   return Buffer.concat([header, qname, qmeta]);
 }
 
+export function isMdnsPtrQueryForService(
+  packet: Buffer,
+  serviceType = POCKETGRID_SERVICE_TYPE,
+): boolean {
+  if (packet.length < 12) return false;
+  const flags = packet.readUInt16BE(2);
+  if ((flags & 0x8000) !== 0) return false; // Response, not Query
+  const qdCount = packet.readUInt16BE(4);
+  let offset = 12;
+  for (let i = 0; i < qdCount && offset < packet.length; i++) {
+    const q = decodeDnsName(packet, offset);
+    offset = q.nextOffset;
+    if (offset + 4 > packet.length) break;
+    const qtype = packet.readUInt16BE(offset);
+    offset += 4;
+    if (q.name === serviceType && (qtype === 12 || qtype === 255)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildMdnsAnnouncementPacket(opts: {
   instanceName: string;
   hostName: string;
@@ -99,6 +140,7 @@ export function buildMdnsAnnouncementPacket(opts: {
   port: number;
   clusterId: string;
   fingerprint: string;
+  ttl?: number;
 }): Buffer {
   const serviceName = POCKETGRID_SERVICE_TYPE;
   const fullInstance = `${opts.instanceName}.${serviceName}`;
@@ -110,7 +152,7 @@ export function buildMdnsAnnouncementPacket(opts: {
   header.writeUInt16BE(0, 4); // QDCOUNT
   header.writeUInt16BE(4, 6); // ANCOUNT = 4 (PTR, SRV, TXT, A)
 
-  const ttl = 120;
+  const ttl = Math.max(0, Math.floor(opts.ttl ?? 120));
 
   // 1. PTR record: _pocketgrid._tcp.local -> <instance>._pocketgrid._tcp.local
   const ptrRdata = encodeDnsName(fullInstance);
@@ -244,19 +286,56 @@ export function parseMdnsAnnouncementPacket(packet: Buffer): Partial<MdnsDiscove
 
 export class MdnsDiscoveryBroadcaster {
   private socket: dgram.Socket | null = null;
-  private mode: 'multicast-active' | 'unicast-fallback' = 'unicast-fallback';
+  private mode: 'multicast-active' | 'beacon-only' = 'beacon-only';
   private peers = new Map<string, MdnsDiscoveredService>();
   private timer: NodeJS.Timeout | null = null;
   private readonly instanceName: string;
   private readonly localIp: string;
   private readonly port: number;
   private readonly fingerprint: string;
+  private clusterId: string;
 
-  constructor(opts: { instanceName: string; port: number; fingerprint: string }) {
+  constructor(opts: {
+    instanceName: string;
+    port: number;
+    fingerprint: string;
+    clusterId?: string;
+  }) {
     this.instanceName = opts.instanceName;
     this.port = opts.port;
     this.fingerprint = opts.fingerprint;
+    this.clusterId = opts.clusterId ?? 'HOME-GRID';
     this.localIp = getPrimaryLanIpv4();
+  }
+
+  setClusterId(clusterId: string) {
+    const cleaned = clusterId.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+    if (cleaned && cleaned !== this.clusterId) {
+      this.clusterId = cleaned;
+      this.sendAnnouncement(120);
+    }
+  }
+
+  private buildPacket(ttl = 120): Buffer {
+    return buildMdnsAnnouncementPacket({
+      instanceName: this.instanceName,
+      hostName: os.hostname().replace(/[^a-zA-Z0-9-]/g, '') || 'pocketgrid-host',
+      ip: this.localIp,
+      port: this.port,
+      clusterId: this.clusterId,
+      fingerprint: this.fingerprint,
+      ttl,
+    });
+  }
+
+  private sendAnnouncement(ttl = 120) {
+    if (!this.socket || this.mode !== 'multicast-active') return;
+    try {
+      const announce = this.buildPacket(ttl);
+      this.socket.send(announce, 0, announce.length, MDNS_PORT, MDNS_MULTICAST_ADDR);
+    } catch {
+      // ignore transient multicast errors
+    }
   }
 
   start() {
@@ -265,7 +344,7 @@ export class MdnsDiscoveryBroadcaster {
       this.socket = sock;
 
       sock.on('error', () => {
-        this.mode = 'unicast-fallback';
+        this.mode = 'beacon-only';
         try {
           sock.close();
         } catch {
@@ -275,6 +354,10 @@ export class MdnsDiscoveryBroadcaster {
       });
 
       sock.on('message', (msg, rinfo) => {
+        if (isMdnsPtrQueryForService(msg)) {
+          this.sendAnnouncement(120);
+          return;
+        }
         const parsed = parseMdnsAnnouncementPacket(msg);
         if (!parsed || !parsed.instanceName) return;
         if (parsed.instanceName === this.instanceName) return;
@@ -299,26 +382,18 @@ export class MdnsDiscoveryBroadcaster {
           this.broadcastOnce();
           this.timer = setInterval(() => this.broadcastOnce(), 10_000);
         } catch {
-          this.mode = 'unicast-fallback';
+          this.mode = 'beacon-only';
         }
       });
     } catch {
-      this.mode = 'unicast-fallback';
+      this.mode = 'beacon-only';
     }
   }
 
   broadcastOnce() {
     if (!this.socket || this.mode !== 'multicast-active') return;
     try {
-      const announce = buildMdnsAnnouncementPacket({
-        instanceName: this.instanceName,
-        hostName: os.hostname().replace(/[^a-zA-Z0-9-]/g, '') || 'pocketgrid-host',
-        ip: this.localIp,
-        port: this.port,
-        clusterId: 'HOME-GRID',
-        fingerprint: this.fingerprint,
-      });
-      this.socket.send(announce, 0, announce.length, MDNS_PORT, MDNS_MULTICAST_ADDR);
+      this.sendAnnouncement(120);
       const query = buildMdnsQueryPacket();
       this.socket.send(query, 0, query.length, MDNS_PORT, MDNS_MULTICAST_ADDR);
     } catch {
@@ -337,6 +412,7 @@ export class MdnsDiscoveryBroadcaster {
       instanceName: this.instanceName,
       localIp: this.localIp,
       port: this.port,
+      clusterId: this.clusterId,
       peers: Array.from(this.peers.values()),
     };
   }
@@ -344,6 +420,9 @@ export class MdnsDiscoveryBroadcaster {
   stop() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.socket && this.mode === 'multicast-active') {
+      this.sendAnnouncement(0); // TTL=0 goodbye packet
+    }
     try {
       this.socket?.close();
     } catch {

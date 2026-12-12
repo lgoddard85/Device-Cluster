@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   deriveSasCode,
+  formatShortFingerprint,
   generateNodeIdentity,
   signDiscoveryBeacon,
   verifyDiscoveryBeacon,
   type DiscoveryBeaconPayload,
   type NodeCryptoIdentity,
-} from '../shared/p2pCrypto';
+} from '../shared/p2pCrypto.ts';
 import type {
   ClientWsMessage,
   ClusterNode,
@@ -19,20 +20,34 @@ import type {
   ProgramKind,
   ServerWsMessage,
   WorkChunk,
-} from '../shared/types';
+} from '../shared/types.ts';
 import {
   detectDevicePlatform,
   getInitialClusterId,
   getOrCreateNodeId,
   getStoredDeviceName,
 } from '../utils/deviceInfo';
+import { loadOrCreateNodeIdentity } from '../utils/keyStore';
+
+export const MAX_LOCAL_SIMULATED_PEERS = 4;
+const WORKER_WATCHDOG_TIMEOUT_MS = 120_000;
+const MAX_CACHED_TILE_JOBS = 3;
 
 interface WorkerResponseMsg {
   jobId: string;
   chunkIndex: number;
+  assignmentId?: string;
   durationMs?: number;
   data?: unknown;
   error?: string;
+}
+
+interface WorkerSlot {
+  worker: Worker;
+  busy: boolean;
+  chunk: WorkChunk | null;
+  startedAt: number | null;
+  retiring: boolean;
 }
 
 interface BatteryManagerLike extends EventTarget {
@@ -49,11 +64,52 @@ interface LocalPeerHandle {
   id: string;
   name: string;
   ws: WebSocket;
-  workers: Worker[];
-  busy: boolean[];
+  slots: WorkerSlot[];
   queue: WorkChunk[];
-  rtcMap: Map<string, { pc: RTCPeerConnection; pendingIce: RTCIceCandidateInit[] }>;
+  rtcMap: Map<string, { pc: RTCPeerConnection; pendingIce: RTCIceCandidateInit[]; makingOffer: boolean }>;
   identity: NodeCryptoIdentity | null;
+}
+
+interface RtcPeerEntry {
+  pc: RTCPeerConnection;
+  dc: RTCDataChannel | null;
+  pendingIce: RTCIceCandidateInit[];
+  fallbackTimer?: number;
+  makingOffer: boolean;
+}
+
+function readTokenFromHash(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const rawHash = window.location.hash.startsWith('#')
+      ? window.location.hash.slice(1)
+      : window.location.hash;
+    const params = new URLSearchParams(rawHash);
+    return (params.get('token') ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function writeTokenToHash(token: string) {
+  if (typeof window === 'undefined' || !token) return;
+  try {
+    const url = new URL(window.location.href);
+    const hashParams = new URLSearchParams(url.hash.startsWith('#') ? url.hash.slice(1) : url.hash);
+    hashParams.set('token', token);
+    url.hash = hashParams.toString();
+    window.history.replaceState({}, '', url.toString());
+  } catch {
+    // ignore history errors
+  }
+}
+
+function getInitialCustomCodePreference(): boolean {
+  try {
+    return localStorage.getItem('pocketgrid_accepts_custom_code') === 'true';
+  } catch {
+    return false;
+  }
 }
 
 function mergeTilesDedup(
@@ -71,6 +127,24 @@ function mergeTilesDedup(
   return Array.from(map.values());
 }
 
+function capTileJobsMap(
+  next: Record<string, MandelbrotTileEvent[]>,
+  latestJobId: string,
+  orderRef: string[],
+): Record<string, MandelbrotTileEvent[]> {
+  const filteredOrder = orderRef.filter((id) => id !== latestJobId);
+  filteredOrder.push(latestJobId);
+  while (filteredOrder.length > MAX_CACHED_TILE_JOBS) {
+    const oldest = filteredOrder.shift();
+    if (oldest) {
+      delete next[oldest];
+    }
+  }
+  orderRef.length = 0;
+  orderRef.push(...filteredOrder);
+  return next;
+}
+
 export function useClusterClient() {
   const platform = useRef(detectDevicePlatform()).current;
   const hardwareCores = useRef(
@@ -84,6 +158,10 @@ export function useClusterClient() {
 
   const nodeId = useRef(getOrCreateNodeId()).current;
 
+  const [clusterToken, setClusterToken] = useState<string>(() => readTokenFromHash());
+  const [authReady, setAuthReady] = useState<boolean>(() => Boolean(readTokenFromHash()));
+  const [authRequired, setAuthRequired] = useState<boolean>(false);
+
   const [clusterId, setClusterIdState] = useState<string>(() => getInitialClusterId());
   const [deviceName, setDeviceNameState] = useState<string>(() =>
     getStoredDeviceName(platform, hardwareCores),
@@ -92,20 +170,32 @@ export function useClusterClient() {
     Math.max(1, Math.min(8, Math.ceil(hardwareCores / 2))),
   );
   const [powerMode, setPowerModeState] = useState<NodePowerMode>('active');
+  const [acceptsCustomCode, setAcceptsCustomCodeState] = useState<boolean>(() =>
+    getInitialCustomCodePreference(),
+  );
   const [batteryLevel, setBatteryLevel] = useState<number | null>(null);
+  const [batterySupported, setBatterySupported] = useState<boolean>(false);
   const [isCharging, setIsCharging] = useState<boolean | null>(null);
   const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
   const [wakeLockSupported, setWakeLockSupported] = useState<boolean>(false);
+  const isSecureContext =
+    typeof window === 'undefined' ? true : window.isSecureContext;
+  const [gpuAvailable, setGpuAvailable] = useState<boolean>(false);
+  const [gpuChecked, setGpuChecked] = useState<boolean>(false);
 
-  const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
+  const [connectionState, setConnectionState] = useState<
+    'connecting' | 'connected' | 'reconnecting' | 'auth-required'
+  >('connecting');
   const [nodes, setNodes] = useState<ClusterNode[]>([]);
   const [jobs, setJobs] = useState<ComputeJob[]>([]);
   const [tilesByJob, setTilesByJob] = useState<Record<string, MandelbrotTileEvent[]>>({});
   const [lastError, setLastError] = useState<string | null>(null);
   const [localPeerIds, setLocalPeerIds] = useState<string[]>([]);
 
-  // P2P Discovery & WebRTC Mesh state
+  // P2P Discovery & Identity state
   const [identity, setIdentity] = useState<NodeCryptoIdentity | null>(null);
+  const [identityPersisted, setIdentityPersisted] = useState<boolean>(false);
+  const [identityNotice, setIdentityNotice] = useState<string | null>(null);
   const [autoApproveNearby, setAutoApproveNearby] = useState<boolean>(false);
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeer[]>([]);
   const [mdnsStatus, setMdnsStatus] = useState<MdnsStatusPayload | null>(null);
@@ -115,23 +205,17 @@ export function useClusterClient() {
   >({});
 
   const wsRef = useRef<WebSocket | null>(null);
-  const workersRef = useRef<Worker[]>([]);
-  const workerBusyRef = useRef<boolean[]>([]);
+  const tokenRef = useRef<string>(clusterToken);
+  tokenRef.current = clusterToken;
+
+  const workerSlotsRef = useRef<WorkerSlot[]>([]);
   const chunkQueueRef = useRef<WorkChunk[]>([]);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const localPeersRef = useRef<Map<string, LocalPeerHandle>>(new Map());
   const fetchedTileJobsRef = useRef<Set<string>>(new Set());
-  const rtcPeersRef = useRef<
-    Map<
-      string,
-      {
-        pc: RTCPeerConnection;
-        dc: RTCDataChannel | null;
-        pendingIce: RTCIceCandidateInit[];
-        fallbackTimer?: number;
-      }
-    >
-  >(new Map());
+  const tileJobOrderRef = useRef<string[]>([]);
+  const discoverySeqRef = useRef<number>(0);
+  const rtcPeersRef = useRef<Map<string, RtcPeerEntry>>(new Map());
   const identityRef = useRef<NodeCryptoIdentity | null>(null);
   identityRef.current = identity;
 
@@ -140,6 +224,8 @@ export function useClusterClient() {
     deviceName,
     activeThreads,
     powerMode,
+    acceptsCustomCode,
+    gpuAvailable,
     batteryLevel,
     isCharging,
     wakeLockActive,
@@ -150,31 +236,73 @@ export function useClusterClient() {
     deviceName,
     activeThreads,
     powerMode,
+    acceptsCustomCode,
+    gpuAvailable,
     batteryLevel,
     isCharging,
     wakeLockActive,
     autoApproveNearby,
   };
 
-  // Generate ECDSA + ECDH P-256 identity on startup
+  // Bootstrap coordinator session token if URL fragment has no #token=
   useEffect(() => {
+    if (clusterToken) {
+      setAuthReady(true);
+      setAuthRequired(false);
+      return;
+    }
+
     let active = true;
-    generateNodeIdentity()
-      .then((id) => {
-        if (active) setIdentity(id);
+    fetch('/api/auth/bootstrap', { method: 'POST' })
+      .then(async (res) => {
+        if (!active) return;
+        if (res.ok) {
+          const data = (await res.json()) as { token?: string };
+          if (data.token) {
+            setClusterToken(data.token);
+            tokenRef.current = data.token;
+            writeTokenToHash(data.token);
+            setAuthRequired(false);
+            setAuthReady(true);
+            return;
+          }
+        }
+        setAuthRequired(true);
+        setAuthReady(true);
+        setConnectionState('auth-required');
       })
       .catch(() => {
-        // SubtleCrypto unavailable only on non-HTTPS non-localhost origins
+        if (!active) return;
+        setAuthRequired(true);
+        setAuthReady(true);
+        setConnectionState('auth-required');
       });
+
+    return () => {
+      active = false;
+    };
+  }, [clusterToken]);
+
+  // Load or generate persistent non-extractable ECDSA + ECDH P-256 identity in IndexedDB
+  useEffect(() => {
+    let active = true;
+    loadOrCreateNodeIdentity().then((res) => {
+      if (!active) return;
+      setIdentity(res.identity);
+      setIdentityPersisted(res.persisted);
+      setIdentityNotice(res.notice);
+    });
     return () => {
       active = false;
     };
   }, []);
 
-  const sendWs = useCallback((msg: ClientWsMessage) => {
+  const sendWs = useCallback((msg: ClientWsMessage): boolean => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(msg));
+      return true;
     }
+    return false;
   }, []);
 
   const announceDiscoveryBeacon = useCallback(async () => {
@@ -207,9 +335,9 @@ export function useClusterClient() {
     }
   }, [announceDiscoveryBeacon, autoApproveNearby, clusterId, connectionState, deviceName, identity]);
 
-  // WebRTC PeerConnection helper for direct DTLS-encrypted P2P DataChannels (with WS Relay fallback)
+  // WebRTC PeerConnection helper with glare rollback & honest pong-verified WS relay fallback
   const setupRtcPeer = useCallback(
-    (remoteNodeId: string, isInitiator: boolean) => {
+    (remoteNodeId: string, isInitiator: boolean): RtcPeerEntry => {
       const existing = rtcPeersRef.current.get(remoteNodeId);
       if (existing) {
         if (existing.fallbackTimer !== undefined) window.clearTimeout(existing.fallbackTimer);
@@ -226,12 +354,7 @@ export function useClusterClient() {
       const pc = new RTCPeerConnection({
         iceServers: isLocalOrigin ? [] : [{ urls: 'stun:stun.l.google.com:19302' }],
       });
-      const entry: {
-        pc: RTCPeerConnection;
-        dc: RTCDataChannel | null;
-        pendingIce: RTCIceCandidateInit[];
-        fallbackTimer?: number;
-      } = { pc, dc: null, pendingIce: [] };
+      const entry: RtcPeerEntry = { pc, dc: null, pendingIce: [], makingOffer: false };
       rtcPeersRef.current.set(remoteNodeId, entry);
 
       setP2pStatusByNode((prev) => ({
@@ -239,16 +362,10 @@ export function useClusterClient() {
         [remoteNodeId]: { status: 'connecting', rttMs: prev[remoteNodeId]?.rttMs ?? null },
       }));
 
-      // Fallback to coordinator WebSocket relay if UDP/ICE is blocked on restricted networks
+      // Probe WS relay RTT after 2.5s if WebRTC DataChannel has not opened;
+      // status upgrades to 'relay' ONLY when a real 'pong' returns.
       entry.fallbackTimer = window.setTimeout(() => {
         if (!entry.dc || entry.dc.readyState !== 'open') {
-          setP2pStatusByNode((prev) => {
-            if (prev[remoteNodeId]?.status === 'connected') return prev;
-            return {
-              ...prev,
-              [remoteNodeId]: { status: 'relay', rttMs: prev[remoteNodeId]?.rttMs ?? null },
-            };
-          });
           sendWs({
             type: 'p2p:rtc-signal',
             payload: {
@@ -341,6 +458,7 @@ export function useClusterClient() {
       if (isInitiator) {
         const dc = pc.createDataChannel('pocketgrid-p2p', { ordered: true });
         wireDataChannel(dc);
+        entry.makingOffer = true;
         pc.createOffer()
           .then((offer) => pc.setLocalDescription(offer).then(() => offer))
           .then((offer) => {
@@ -355,6 +473,9 @@ export function useClusterClient() {
           })
           .catch(() => {
             // ignore SDP errors
+          })
+          .finally(() => {
+            entry.makingOffer = false;
           });
       } else {
         pc.ondatachannel = (ev) => {
@@ -368,79 +489,189 @@ export function useClusterClient() {
   );
 
   const dispatchQueuedChunks = useCallback(() => {
-    const workers = workersRef.current;
-    const busy = workerBusyRef.current;
+    const slots = workerSlotsRef.current;
     const queue = chunkQueueRef.current;
 
     while (queue.length > 0) {
-      const freeIdx = busy.findIndex((b) => !b);
-      if (freeIdx === -1 || !workers[freeIdx]) break;
+      const slot = slots.find((s) => !s.busy && !s.retiring);
+      if (!slot) break;
       const nextChunk = queue.shift()!;
-      busy[freeIdx] = true;
-      workers[freeIdx].postMessage(nextChunk);
+      slot.busy = true;
+      slot.chunk = nextChunk;
+      slot.startedAt = Date.now();
+      slot.worker.postMessage(nextChunk);
     }
   }, []);
 
-  // Maintain Web Worker pool matching activeThreads
+  const createWorkerSlot = useCallback((): WorkerSlot => {
+    const slot: WorkerSlot = {
+      worker: new Worker(new URL('../workers/computeWorker.ts', import.meta.url), {
+        type: 'module',
+      }),
+      busy: false,
+      chunk: null,
+      startedAt: null,
+      retiring: false,
+    };
+
+    const retireOrContinue = () => {
+      if (slot.retiring) {
+        slot.worker.terminate();
+        const idx = workerSlotsRef.current.indexOf(slot);
+        if (idx !== -1) {
+          workerSlotsRef.current.splice(idx, 1);
+        }
+      } else {
+        dispatchQueuedChunks();
+      }
+    };
+
+    slot.worker.onmessage = (ev: MessageEvent<WorkerResponseMsg>) => {
+      const finishedChunk = slot.chunk;
+      slot.busy = false;
+      slot.chunk = null;
+      slot.startedAt = null;
+
+      const { jobId, chunkIndex, assignmentId, durationMs, data, error } = ev.data;
+      if (error) {
+        sendWs({
+          type: 'chunk:error',
+          payload: {
+            jobId,
+            chunkIndex,
+            assignmentId: assignmentId ?? finishedChunk?.assignmentId,
+            error,
+          },
+        });
+      } else {
+        sendWs({
+          type: 'chunk:complete',
+          payload: {
+            jobId,
+            chunkIndex,
+            assignmentId: assignmentId ?? finishedChunk?.assignmentId,
+            durationMs: durationMs ?? 1,
+            data,
+          },
+        });
+      }
+
+      retireOrContinue();
+    };
+
+    slot.worker.onerror = (err) => {
+      const failedChunk = slot.chunk;
+      slot.busy = false;
+      slot.chunk = null;
+      slot.startedAt = null;
+
+      if (failedChunk) {
+        sendWs({
+          type: 'chunk:error',
+          payload: {
+            jobId: failedChunk.jobId,
+            chunkIndex: failedChunk.chunkIndex,
+            assignmentId: failedChunk.assignmentId,
+            error: err.message || 'Compute worker crashed',
+          },
+        });
+      }
+      setLastError(err.message || 'Compute worker encountered an error');
+
+      slot.worker.terminate();
+      const idx = workerSlotsRef.current.indexOf(slot);
+      if (slot.retiring) {
+        if (idx !== -1) workerSlotsRef.current.splice(idx, 1);
+      } else if (idx !== -1) {
+        workerSlotsRef.current[idx] = createWorkerSlot();
+        dispatchQueuedChunks();
+      }
+    };
+
+    return slot;
+  }, [dispatchQueuedChunks, sendWs]);
+
+  // Maintain Web Worker pool matching activeThreads with graceful retirement
   useEffect(() => {
     const targetCount = Math.max(1, Math.min(16, activeThreads));
-    const current = workersRef.current;
+    const slots = workerSlotsRef.current;
 
-    while (current.length < targetCount) {
-      const workerIdx = current.length;
-      const worker = new Worker(new URL('../workers/computeWorker.ts', import.meta.url), {
-        type: 'module',
-      });
-      worker.onmessage = (ev: MessageEvent<WorkerResponseMsg>) => {
-        workerBusyRef.current[workerIdx] = false;
-        const { jobId, chunkIndex, durationMs, data, error } = ev.data;
-        if (error) {
-          sendWs({
-            type: 'chunk:error',
-            payload: { jobId, chunkIndex, error },
-          });
-        } else {
-          sendWs({
-            type: 'chunk:complete',
-            payload: {
-              jobId,
-              chunkIndex,
-              durationMs: durationMs ?? 1,
-              data,
-            },
-          });
-        }
-        dispatchQueuedChunks();
-      };
-      worker.onerror = (err) => {
-        workerBusyRef.current[workerIdx] = false;
-        setLastError(err.message || 'Compute worker encountered an error');
-        dispatchQueuedChunks();
-      };
-      current.push(worker);
-      workerBusyRef.current.push(false);
+    // Un-retire existing idle/busy workers if user slides threads back up
+    for (const slot of slots) {
+      slot.retiring = false;
     }
 
-    while (current.length > targetCount) {
-      const removed = current.pop();
-      workerBusyRef.current.pop();
-      removed?.terminate();
+    const activeSlotsCount = () => slots.filter((s) => !s.retiring).length;
+
+    while (activeSlotsCount() < targetCount) {
+      slots.push(createWorkerSlot());
+    }
+
+    for (let i = slots.length - 1; i >= 0 && activeSlotsCount() > targetCount; i--) {
+      const slot = slots[i];
+      if (!slot.retiring) {
+        if (!slot.busy) {
+          slot.worker.terminate();
+          slots.splice(i, 1);
+        } else {
+          slot.retiring = true;
+        }
+      }
     }
 
     dispatchQueuedChunks();
-  }, [activeThreads, dispatchQueuedChunks, sendWs]);
+  }, [activeThreads, createWorkerSlot, dispatchQueuedChunks]);
+
+  // Client worker watchdog: terminate and respawn workers running > 120s
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const slots = workerSlotsRef.current;
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        if (slot.busy && slot.startedAt !== null && now - slot.startedAt > WORKER_WATCHDOG_TIMEOUT_MS) {
+          const hungChunk = slot.chunk;
+          slot.worker.terminate();
+          slot.busy = false;
+          slot.chunk = null;
+          slot.startedAt = null;
+
+          if (hungChunk) {
+            sendWs({
+              type: 'chunk:error',
+              payload: {
+                jobId: hungChunk.jobId,
+                chunkIndex: hungChunk.chunkIndex,
+                assignmentId: hungChunk.assignmentId,
+                error: 'Worker exceeded 120s watchdog timeout',
+              },
+            });
+          }
+
+          if (slot.retiring) {
+            slots.splice(i, 1);
+            i--;
+          } else {
+            slots[i] = createWorkerSlot();
+          }
+          dispatchQueuedChunks();
+        }
+      }
+    }, 5_000);
+
+    return () => window.clearInterval(timer);
+  }, [createWorkerSlot, dispatchQueuedChunks, sendWs]);
 
   // Cleanup workers, peers, and WebRTC channels on unmount
   useEffect(() => {
     return () => {
-      for (const w of workersRef.current) {
-        w.terminate();
+      for (const slot of workerSlotsRef.current) {
+        slot.worker.terminate();
       }
-      workersRef.current = [];
-      workerBusyRef.current = [];
+      workerSlotsRef.current = [];
       for (const peer of localPeersRef.current.values()) {
         peer.ws.close();
-        for (const w of peer.workers) w.terminate();
+        for (const s of peer.slots) s.worker.terminate();
         for (const rtc of peer.rtcMap.values()) rtc.pc.close();
       }
       localPeersRef.current.clear();
@@ -457,8 +688,12 @@ export function useClusterClient() {
     const nav = navigator as unknown as {
       getBattery?: () => Promise<BatteryManagerLike>;
     };
-    if (typeof nav.getBattery !== 'function') return;
+    if (typeof nav.getBattery !== 'function') {
+      setBatterySupported(false);
+      return;
+    }
 
+    setBatterySupported(true);
     let batteryObj: BatteryManagerLike | null = null;
     const syncBattery = () => {
       if (!batteryObj) return;
@@ -472,14 +707,16 @@ export function useClusterClient() {
       });
     };
 
-    nav.getBattery().then((bat) => {
-      batteryObj = bat;
-      syncBattery();
-      bat.addEventListener('levelchange', syncBattery);
-      bat.addEventListener('chargingchange', syncBattery);
-    }).catch(() => {
-      // Ignore
-    });
+    nav.getBattery()
+      .then((bat) => {
+        batteryObj = bat;
+        syncBattery();
+        bat.addEventListener('levelchange', syncBattery);
+        bat.addEventListener('chargingchange', syncBattery);
+      })
+      .catch(() => {
+        setBatterySupported(false);
+      });
 
     return () => {
       if (batteryObj) {
@@ -490,8 +727,54 @@ export function useClusterClient() {
   }, [sendWs]);
 
   useEffect(() => {
-    setWakeLockSupported(typeof navigator !== 'undefined' && 'wakeLock' in navigator);
+    setWakeLockSupported(
+      typeof navigator !== 'undefined' &&
+        typeof window !== 'undefined' &&
+        window.isSecureContext &&
+        'wakeLock' in navigator,
+    );
   }, []);
+
+  // Probe real WebGPU adapter availability (only true in secure context with a working adapter)
+  useEffect(() => {
+    let active = true;
+    const navGpu =
+      typeof navigator !== 'undefined'
+        ? (
+            navigator as unknown as {
+              gpu?: {
+                requestAdapter?: (opts?: { powerPreference?: string }) => Promise<unknown | null>;
+              };
+            }
+          ).gpu
+        : undefined;
+
+    if (!isSecureContext || !navGpu || typeof navGpu.requestAdapter !== 'function') {
+      setGpuAvailable(false);
+      setGpuChecked(true);
+      return;
+    }
+
+    navGpu
+      .requestAdapter({ powerPreference: 'high-performance' })
+      .then((adapter) => {
+        if (!active) return;
+        const available = Boolean(adapter);
+        setGpuAvailable(available);
+        setGpuChecked(true);
+        sendWs({ type: 'node:update', payload: { gpuAvailable: available } });
+      })
+      .catch(() => {
+        if (!active) return;
+        setGpuAvailable(false);
+        setGpuChecked(true);
+        sendWs({ type: 'node:update', payload: { gpuAvailable: false } });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isSecureContext, sendWs]);
 
   const toggleWakeLock = useCallback(async () => {
     const nav = navigator as unknown as {
@@ -522,12 +805,17 @@ export function useClusterClient() {
         sendWs({ type: 'node:update', payload: { wakeLockActive: false } });
       });
     } catch {
-      setLastError('Screen Wake Lock requires active tab visibility on this device.');
+      setLastError('Screen Wake Lock requires active tab visibility on HTTPS or localhost.');
     }
   }, [sendWs]);
 
   // Primary WebSocket connection with automatic reconnect
   useEffect(() => {
+    if (!authReady || !clusterToken) {
+      if (authRequired) setConnectionState('auth-required');
+      return;
+    }
+
     let closedByCleanup = false;
     let reconnectTimer: number | null = null;
     let attempt = 0;
@@ -549,6 +837,7 @@ export function useClusterClient() {
           JSON.stringify({
             type: 'node:register',
             payload: {
+              token: tokenRef.current,
               clusterId: cfg.clusterId,
               nodeId,
               name: cfg.deviceName,
@@ -560,6 +849,8 @@ export function useClusterClient() {
               isCharging: cfg.isCharging,
               wakeLockActive: cfg.wakeLockActive,
               powerMode: cfg.powerMode,
+              acceptsCustomCode: cfg.acceptsCustomCode,
+              gpuAvailable: cfg.gpuAvailable,
             },
           } satisfies ClientWsMessage),
         );
@@ -591,11 +882,15 @@ export function useClusterClient() {
           dispatchQueuedChunks();
         } else if (msg.type === 'mandelbrot:tile') {
           const tile = msg.payload;
-          setTilesByJob((prev) => ({
-            ...prev,
-            [tile.jobId]: mergeTilesDedup(prev[tile.jobId] ?? [], [tile]),
-          }));
+          setTilesByJob((prev) => {
+            const updated = {
+              ...prev,
+              [tile.jobId]: mergeTilesDedup(prev[tile.jobId] ?? [], [tile]),
+            };
+            return capTileJobsMap(updated, tile.jobId, tileJobOrderRef.current);
+          });
         } else if (msg.type === 'discovery:peers') {
+          const seq = ++discoverySeqRef.current;
           setMdnsStatus(msg.payload.mdns);
           const id = identityRef.current;
           const verifiedPeers: DiscoveredPeer[] = [];
@@ -637,7 +932,9 @@ export function useClusterClient() {
               sasCode,
             });
           }
-          setDiscoveredPeers(verifiedPeers);
+          if (seq === discoverySeqRef.current) {
+            setDiscoveredPeers(verifiedPeers);
+          }
         } else if (msg.type === 'p2p:pair-request') {
           const req = msg.payload;
           const id = identityRef.current;
@@ -663,6 +960,9 @@ export function useClusterClient() {
                 clusterId: req.targetClusterId,
               },
             });
+            if (req.targetClusterId !== latestConfigRef.current.clusterId) {
+              switchCluster(req.targetClusterId);
+            }
           } else {
             setIncomingPairRequests((prev) => {
               if (prev.some((p) => p.fromNodeId === req.fromNodeId)) return prev;
@@ -713,7 +1013,18 @@ export function useClusterClient() {
           if (!entry) return;
           try {
             if (sig.signalType === 'offer') {
-              await entry.pc.setRemoteDescription(new RTCSessionDescription(sig.data as RTCSessionDescriptionInit));
+              const polite = nodeId.localeCompare(sig.fromNodeId) < 0;
+              const offerCollision =
+                entry.makingOffer || entry.pc.signalingState !== 'stable';
+              if (offerCollision && !polite) {
+                return;
+              }
+              if (offerCollision && polite) {
+                await entry.pc.setLocalDescription({ type: 'rollback' });
+              }
+              await entry.pc.setRemoteDescription(
+                new RTCSessionDescription(sig.data as RTCSessionDescriptionInit),
+              );
               for (const cand of entry.pendingIce.splice(0)) {
                 await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
               }
@@ -728,7 +1039,9 @@ export function useClusterClient() {
                 },
               });
             } else if (sig.signalType === 'answer') {
-              await entry.pc.setRemoteDescription(new RTCSessionDescription(sig.data as RTCSessionDescriptionInit));
+              await entry.pc.setRemoteDescription(
+                new RTCSessionDescription(sig.data as RTCSessionDescriptionInit),
+              );
               for (const cand of entry.pendingIce.splice(0)) {
                 await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
               }
@@ -744,12 +1057,22 @@ export function useClusterClient() {
             // ignore transient ICE race
           }
         } else if (msg.type === 'error') {
+          if (msg.payload.code === 'AUTH_INVALID' || msg.payload.code === 'AUTH_REQUIRED') {
+            setAuthRequired(true);
+            setConnectionState('auth-required');
+          }
           setLastError(msg.payload.message);
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (closeEvent) => {
+        chunkQueueRef.current = [];
         if (closedByCleanup) return;
+        if (closeEvent.code === 4001) {
+          setAuthRequired(true);
+          setConnectionState('auth-required');
+          return;
+        }
         setConnectionState('reconnecting');
         attempt++;
         const delay = Math.min(5000, 500 * attempt);
@@ -761,10 +1084,37 @@ export function useClusterClient() {
 
     return () => {
       closedByCleanup = true;
+      chunkQueueRef.current = [];
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [announceDiscoveryBeacon, clusterId, dispatchQueuedChunks, hardwareCores, memoryGb, nodeId, platform, sendWs, setupRtcPeer]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    announceDiscoveryBeacon,
+    authReady,
+    authRequired,
+    clusterId,
+    clusterToken,
+    dispatchQueuedChunks,
+    hardwareCores,
+    memoryGb,
+    nodeId,
+    platform,
+    sendWs,
+    setupRtcPeer,
+  ]);
+
+  const submitClusterToken = useCallback((rawToken: string) => {
+    const cleaned = rawToken.trim();
+    if (!cleaned) return false;
+    setLastError(null);
+    setAuthRequired(false);
+    setAuthReady(true);
+    setClusterToken(cleaned);
+    tokenRef.current = cleaned;
+    writeTokenToHash(cleaned);
+    return true;
+  }, []);
 
   const updateDeviceName = useCallback(
     (name: string) => {
@@ -798,9 +1148,23 @@ export function useClusterClient() {
     [sendWs],
   );
 
+  const updateAcceptsCustomCode = useCallback(
+    (accepted: boolean) => {
+      setAcceptsCustomCodeState(accepted);
+      try {
+        localStorage.setItem('pocketgrid_accepts_custom_code', String(accepted));
+      } catch {
+        // ignore
+      }
+      sendWs({ type: 'node:update', payload: { acceptsCustomCode: accepted } });
+    },
+    [sendWs],
+  );
+
   const switchCluster = useCallback((nextClusterId: string) => {
     const cleaned = nextClusterId.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
     if (!cleaned) return false;
+    chunkQueueRef.current = [];
     try {
       localStorage.setItem('pocketgrid_cluster_id', cleaned);
       const url = new URL(window.location.href);
@@ -810,13 +1174,15 @@ export function useClusterClient() {
       // ignore
     }
     for (const peer of localPeersRef.current.values()) {
+      peer.queue = [];
       peer.ws.close();
-      for (const w of peer.workers) w.terminate();
+      for (const s of peer.slots) s.worker.terminate();
       for (const rtc of peer.rtcMap.values()) rtc.pc.close();
     }
     localPeersRef.current.clear();
     setLocalPeerIds([]);
     fetchedTileJobsRef.current.clear();
+    tileJobOrderRef.current = [];
     setTilesByJob({});
     setClusterIdState(cleaned);
     return true;
@@ -828,41 +1194,70 @@ export function useClusterClient() {
       title: string,
       params: Record<string, number | string>,
       customCode?: string,
-    ) => {
+      options?: { targetNodeIds?: string[]; clientRequestId?: string },
+    ): boolean => {
       setLastError(null);
-      sendWs({
+      const sent = sendWs({
         type: 'job:submit',
-        payload: { programKind, title, params, customCode },
+        payload: {
+          programKind,
+          title,
+          params,
+          customCode,
+          targetNodeIds: options?.targetNodeIds,
+          clientRequestId: options?.clientRequestId,
+        },
       });
+      if (!sent) {
+        setLastError('Cannot submit job while disconnected from the coordinator.');
+        return false;
+      }
+      return true;
     },
     [sendWs],
   );
 
   const cancelJob = useCallback(
-    (jobId: string) => {
-      sendWs({ type: 'job:cancel', payload: { jobId } });
+    (jobId: string): boolean => {
+      const sent = sendWs({ type: 'job:cancel', payload: { jobId } });
+      if (!sent) {
+        setLastError('Cannot cancel job while disconnected from the coordinator.');
+        return false;
+      }
+      return true;
     },
     [sendWs],
   );
 
   const loadTilesForJob = useCallback(
     async (jobId: string) => {
-      if (fetchedTileJobsRef.current.has(jobId)) return;
+      if (fetchedTileJobsRef.current.has(jobId) || !tokenRef.current) return;
       fetchedTileJobsRef.current.add(jobId);
       try {
         const res = await fetch(
           `/api/clusters/${encodeURIComponent(clusterId)}/jobs/${encodeURIComponent(jobId)}/tiles`,
+          {
+            headers: {
+              Authorization: `Bearer ${tokenRef.current}`,
+            },
+          },
         );
-        if (!res.ok) return;
+        if (!res.ok) {
+          fetchedTileJobsRef.current.delete(jobId);
+          return;
+        }
         const json = (await res.json()) as { tiles?: MandelbrotTileEvent[] };
         if (json.tiles && json.tiles.length > 0) {
-          setTilesByJob((prev) => ({
-            ...prev,
-            [jobId]: mergeTilesDedup(prev[jobId] ?? [], json.tiles!),
-          }));
+          setTilesByJob((prev) => {
+            const updated = {
+              ...prev,
+              [jobId]: mergeTilesDedup(prev[jobId] ?? [], json.tiles!),
+            };
+            return capTileJobsMap(updated, jobId, tileJobOrderRef.current);
+          });
         }
       } catch {
-        // ignore
+        fetchedTileJobsRef.current.delete(jobId);
       }
     },
     [clusterId],
@@ -922,26 +1317,36 @@ export function useClusterClient() {
     [sendWs],
   );
 
-  // Real independent WebSocket + Web Worker + ECDSA/ECDH + WebRTC DataChannel peer
+  // Simulated local peer (capped at 4; carries coordinator token and echoes assignmentId)
   const spawnLocalPeer = useCallback(() => {
+    if (localPeersRef.current.size >= MAX_LOCAL_SIMULATED_PEERS) {
+      setLastError(`Maximum of ${MAX_LOCAL_SIMULATED_PEERS} simulated local peers reached.`);
+      return;
+    }
+    if (!tokenRef.current) {
+      setLastError('Enter a valid cluster token before adding a local test peer.');
+      return;
+    }
+
     const peerIndex = localPeersRef.current.size + 1;
     const peerId = `peer-${Math.random().toString(36).slice(2, 7)}`;
-    const peerName = `Local Android Peer #${peerIndex}`;
+    const peerName = `Simulated Android #${peerIndex}`;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
 
     const peerThreads = 2;
-    const workers: Worker[] = [];
-    const busy: boolean[] = [];
+    const slots: WorkerSlot[] = [];
     const queue: WorkChunk[] = [];
-    const rtcMap = new Map<string, { pc: RTCPeerConnection; pendingIce: RTCIceCandidateInit[] }>();
+    const rtcMap = new Map<
+      string,
+      { pc: RTCPeerConnection; pendingIce: RTCIceCandidateInit[]; makingOffer: boolean }
+    >();
 
     const handle: LocalPeerHandle = {
       id: peerId,
       name: peerName,
       ws,
-      workers,
-      busy,
+      slots,
       queue,
       rtcMap,
       identity: null,
@@ -949,11 +1354,13 @@ export function useClusterClient() {
 
     const dispatchPeerQueue = () => {
       while (queue.length > 0) {
-        const idx = busy.findIndex((b) => !b);
-        if (idx === -1 || !workers[idx]) break;
+        const freeSlot = slots.find((s) => !s.busy);
+        if (!freeSlot) break;
         const chunk = queue.shift()!;
-        busy[idx] = true;
-        workers[idx].postMessage(chunk);
+        freeSlot.busy = true;
+        freeSlot.chunk = chunk;
+        freeSlot.startedAt = Date.now();
+        freeSlot.worker.postMessage(chunk);
       }
     };
 
@@ -961,8 +1368,18 @@ export function useClusterClient() {
       const w = new Worker(new URL('../workers/computeWorker.ts', import.meta.url), {
         type: 'module',
       });
+      const slot: WorkerSlot = {
+        worker: w,
+        busy: false,
+        chunk: null,
+        startedAt: null,
+        retiring: false,
+      };
       w.onmessage = (ev: MessageEvent<WorkerResponseMsg>) => {
-        busy[i] = false;
+        const finished = slot.chunk;
+        slot.busy = false;
+        slot.chunk = null;
+        slot.startedAt = null;
         if (ws.readyState === WebSocket.OPEN) {
           if (ev.data.error) {
             ws.send(
@@ -971,6 +1388,7 @@ export function useClusterClient() {
                 payload: {
                   jobId: ev.data.jobId,
                   chunkIndex: ev.data.chunkIndex,
+                  assignmentId: ev.data.assignmentId ?? finished?.assignmentId,
                   error: ev.data.error,
                 },
               } satisfies ClientWsMessage),
@@ -982,6 +1400,7 @@ export function useClusterClient() {
                 payload: {
                   jobId: ev.data.jobId,
                   chunkIndex: ev.data.chunkIndex,
+                  assignmentId: ev.data.assignmentId ?? finished?.assignmentId,
                   durationMs: ev.data.durationMs ?? 1,
                   data: ev.data.data,
                 },
@@ -991,8 +1410,27 @@ export function useClusterClient() {
         }
         dispatchPeerQueue();
       };
-      workers.push(w);
-      busy.push(false);
+      w.onerror = (err) => {
+        const failed = slot.chunk;
+        slot.busy = false;
+        slot.chunk = null;
+        slot.startedAt = null;
+        if (failed && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'chunk:error',
+              payload: {
+                jobId: failed.jobId,
+                chunkIndex: failed.chunkIndex,
+                assignmentId: failed.assignmentId,
+                error: err.message || 'Simulated peer worker crashed',
+              },
+            } satisfies ClientWsMessage),
+          );
+        }
+        dispatchPeerQueue();
+      };
+      slots.push(slot);
     }
 
     ws.onopen = async () => {
@@ -1000,6 +1438,7 @@ export function useClusterClient() {
         JSON.stringify({
           type: 'node:register',
           payload: {
+            token: tokenRef.current,
             clusterId: latestConfigRef.current.clusterId,
             nodeId: peerId,
             name: peerName,
@@ -1011,13 +1450,15 @@ export function useClusterClient() {
             isCharging: true,
             wakeLockActive: true,
             powerMode: 'active',
+            acceptsCustomCode: false,
+            gpuAvailable: false,
             isLocalPeer: true,
           },
         } satisfies ClientWsMessage),
       );
 
       try {
-        const peerCrypto = await generateNodeIdentity();
+        const peerCrypto = await generateNodeIdentity({ extractable: false });
         handle.identity = peerCrypto;
         const beacon: DiscoveryBeaconPayload = {
           nodeId: peerId,
@@ -1028,7 +1469,7 @@ export function useClusterClient() {
           signingPublicJwk: peerCrypto.signingPublicJwk,
           ecdhPublicJwk: peerCrypto.ecdhPublicJwk,
           fingerprint: peerCrypto.fingerprint,
-          autoApproveSameCluster: true,
+          autoApproveSameCluster: false,
           timestamp: Date.now(),
         };
         const signature = await signDiscoveryBeacon(beacon, peerCrypto.signingPrivateKey);
@@ -1041,7 +1482,7 @@ export function useClusterClient() {
           );
         }
       } catch {
-        // ignore
+        // ignore if SubtleCrypto unavailable in insecure origin
       }
     };
 
@@ -1087,7 +1528,7 @@ export function useClusterClient() {
             const pc = new RTCPeerConnection({
               iceServers: isLocalOrigin ? [] : [{ urls: 'stun:stun.l.google.com:19302' }],
             });
-            rtcEntry = { pc, pendingIce: [] };
+            rtcEntry = { pc, pendingIce: [], makingOffer: false };
             rtcMap.set(sig.fromNodeId, rtcEntry);
             pc.onicecandidate = (iceEv) => {
               if (iceEv.candidate && ws.readyState === WebSocket.OPEN) {
@@ -1151,14 +1592,19 @@ export function useClusterClient() {
       }
     };
 
+    ws.onclose = () => {
+      queue.length = 0;
+    };
+
     localPeersRef.current.set(peerId, handle);
     setLocalPeerIds(Array.from(localPeersRef.current.keys()));
   }, []);
 
   const removeLocalPeers = useCallback(() => {
     for (const peer of localPeersRef.current.values()) {
+      peer.queue = [];
       peer.ws.close();
-      for (const w of peer.workers) w.terminate();
+      for (const s of peer.slots) s.worker.terminate();
       for (const rtc of peer.rtcMap.values()) rtc.pc.close();
     }
     localPeersRef.current.clear();
@@ -1180,28 +1626,40 @@ export function useClusterClient() {
     hardwareCores,
     memoryGb,
     clusterId,
+    clusterToken,
+    authRequired,
     deviceName,
     activeThreads,
     powerMode,
+    acceptsCustomCode,
     batteryLevel,
+    batterySupported,
     isCharging,
     wakeLockActive,
     wakeLockSupported,
+    isSecureContext,
+    gpuAvailable,
+    gpuChecked,
     connectionState,
     nodes,
     jobs,
     tilesByJob,
     lastError,
     localPeerCount: localPeerIds.length,
-    identityFingerprint: identity?.fingerprint ?? null,
+    identityFingerprint: identity ? formatShortFingerprint(identity.fingerprint) : null,
+    identityFullFingerprint: identity?.fingerprint ?? null,
+    identityPersisted,
+    identityNotice,
     autoApproveNearby,
     discoveredPeers: enrichedDiscoveredPeers,
     mdnsStatus,
     incomingPairRequests,
     setAutoApproveNearby,
+    submitClusterToken,
     updateDeviceName,
     updateActiveThreads,
     updatePowerMode,
+    updateAcceptsCustomCode,
     toggleWakeLock,
     switchCluster,
     submitJob,

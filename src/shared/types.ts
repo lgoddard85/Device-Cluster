@@ -7,6 +7,7 @@ export type ProgramKind =
   | 'monte-carlo-pi'
   | 'mandelbrot-tiles'
   | 'hash-search'
+  | 'webgpu-matmul'
   | 'custom-js';
 
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -23,7 +24,9 @@ export interface ClusterNode {
   isCharging: boolean | null;
   wakeLockActive: boolean;
   powerMode: NodePowerMode;
-  throughputScore: number; // chunks/sec normalized weight
+  acceptsCustomCode: boolean;
+  gpuAvailable?: boolean;
+  throughputScore: number; // normalized work-rate weight
   completedChunks: number;
   avgChunkMs: number;
   inFlightChunks: number;
@@ -40,6 +43,7 @@ export interface ProgramParamField {
   max?: number;
   step?: number;
   defaultValue: number | string;
+  options?: Array<{ label: string; value: number | string }>;
 }
 
 export interface ComputeProgramPreset {
@@ -57,11 +61,14 @@ export interface WorkChunk {
   kind: ProgramKind;
   payload: Record<string, number | string>;
   customCode?: string;
+  assignmentId?: string;
+  attempt?: number;
 }
 
 export interface ChunkResultPayload {
   jobId: string;
   chunkIndex: number;
+  assignmentId?: string;
   nodeId: string;
   durationMs: number;
   data: unknown;
@@ -84,6 +91,13 @@ export interface JobResultSummary {
   hashMatch?: { nonce: number; hash: string };
   customOutput?: unknown;
   mandelbrotCompletedTiles?: number;
+  matmulSummary?: {
+    matrixSize: number;
+    checksum: number;
+    totalGflops: number;
+    wallSeconds: number;
+    deviceGflops?: Array<{ nodeId: string; nodeName: string; gflops: number; rows: number }>;
+  };
 }
 
 export interface ComputeJob {
@@ -93,10 +107,13 @@ export interface ComputeJob {
   title: string;
   params: Record<string, number | string>;
   customCode?: string;
+  targetNodeIds?: string[];
+  clientRequestId?: string;
   status: JobStatus;
   totalChunks: number;
   completedChunks: number;
   failedChunks: number;
+  retryCount?: number;
   createdAt: number;
   startedAt?: number;
   completedAt?: number;
@@ -104,6 +121,7 @@ export interface ComputeJob {
   nodeContributions: Record<string, NodeContribution>;
   resultSummary?: JobResultSummary;
   errorMessage?: string;
+  waitingReason?: string;
   mandelbrotMeta?: {
     width: number;
     height: number;
@@ -122,7 +140,8 @@ export interface MandelbrotTileEvent {
   tileRow: number;
   pxWidth: number;
   pxHeight: number;
-  rgba: number[];
+  rgbaBase64: string;
+  rgba?: number[];
 }
 
 export interface DiscoveredPeer {
@@ -156,11 +175,12 @@ export interface PairingRequestEvent {
 }
 
 export interface MdnsStatusPayload {
-  mode: 'multicast-active' | 'unicast-fallback';
+  mode: 'multicast-active' | 'beacon-only';
   serviceType: string;
   instanceName: string;
   localIp: string;
   port: number;
+  clusterId?: string;
   peers: Array<{
     instanceName: string;
     host: string;
@@ -184,6 +204,7 @@ export type ClientWsMessage =
   | {
       type: 'node:register';
       payload: {
+        token?: string;
         clusterId: string;
         nodeId: string;
         name: string;
@@ -195,6 +216,8 @@ export type ClientWsMessage =
         isCharging: boolean | null;
         wakeLockActive: boolean;
         powerMode: NodePowerMode;
+        acceptsCustomCode?: boolean;
+        gpuAvailable?: boolean;
         isLocalPeer?: boolean;
       };
     }
@@ -203,7 +226,14 @@ export type ClientWsMessage =
       payload: Partial<
         Pick<
           ClusterNode,
-          'name' | 'activeThreads' | 'batteryLevel' | 'isCharging' | 'wakeLockActive' | 'powerMode'
+          | 'name'
+          | 'activeThreads'
+          | 'batteryLevel'
+          | 'isCharging'
+          | 'wakeLockActive'
+          | 'powerMode'
+          | 'acceptsCustomCode'
+          | 'gpuAvailable'
         >
       >;
     }
@@ -214,6 +244,8 @@ export type ClientWsMessage =
         title: string;
         params: Record<string, number | string>;
         customCode?: string;
+        targetNodeIds?: string[];
+        clientRequestId?: string;
       };
     }
   | {
@@ -225,6 +257,7 @@ export type ClientWsMessage =
       payload: {
         jobId: string;
         chunkIndex: number;
+        assignmentId?: string;
         durationMs: number;
         data: unknown;
       };
@@ -234,6 +267,7 @@ export type ClientWsMessage =
       payload: {
         jobId: string;
         chunkIndex: number;
+        assignmentId?: string;
         error: string;
       };
     }
@@ -332,5 +366,5 @@ export type ServerWsMessage =
     }
   | {
       type: 'error';
-      payload: { message: string };
+      payload: { message: string; code?: string };
     };

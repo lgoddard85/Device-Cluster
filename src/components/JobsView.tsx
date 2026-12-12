@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Square } from 'lucide-react';
-import type { ComputeJob, MandelbrotTileEvent } from '../shared/types';
+import type { ComputeJob, MandelbrotTileEvent } from '../shared/types.ts';
 import { getPlatformLabel } from '../utils/deviceInfo';
 import { MandelbrotCanvas } from './MandelbrotCanvas';
 
@@ -23,18 +23,19 @@ export const JobsView: React.FC<JobsViewProps> = ({
   onLoadTiles,
   onGoToPrograms,
 }) => {
-  const [filter, setFilter] = useState<'all' | 'running' | 'completed'>('all');
+  const [filter, setFilter] = useState<'all' | 'running' | 'completed' | 'stopped'>('all');
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const filteredJobs = jobs.filter((j) => {
     if (filter === 'running') return j.status === 'running' || j.status === 'queued';
     if (filter === 'completed') return j.status === 'completed';
+    if (filter === 'stopped') return j.status === 'failed' || j.status === 'cancelled';
     return true;
   });
 
   const activeJob =
     filteredJobs.find((j) => j.id === selectedJobId) ??
     filteredJobs[0] ??
-    jobs[0] ??
     null;
 
   useEffect(() => {
@@ -42,6 +43,14 @@ export const JobsView: React.FC<JobsViewProps> = ({
       onLoadTiles(activeJob.id);
     }
   }, [activeJob, onLoadTiles]);
+
+  useEffect(() => {
+    if (!activeJob || (activeJob.status !== 'running' && activeJob.status !== 'queued')) {
+      return;
+    }
+    const timer = window.setInterval(() => setNowTick(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, [activeJob]);
 
   const statusText = (job: ComputeJob) => {
     switch (job.status) {
@@ -57,6 +66,14 @@ export const JobsView: React.FC<JobsViewProps> = ({
         return 'Failed';
     }
   };
+
+  const elapsedSeconds =
+    activeJob?.startedAt !== undefined
+      ? (
+          ((activeJob.completedAt ?? nowTick) - activeJob.startedAt) /
+          1000
+        ).toFixed(2)
+      : null;
 
   return (
     <div className="space-y-6">
@@ -81,6 +98,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
               { id: 'all', label: 'All' },
               { id: 'running', label: 'Running' },
               { id: 'completed', label: 'Completed' },
+              { id: 'stopped', label: 'Failed / Stopped' },
             ] as const
           ).map((tab) => {
             const active = filter === tab.id;
@@ -158,6 +176,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
                     <div className="mt-1 flex items-center justify-between text-xs text-slate-500 tabular-nums">
                       <span>
                         {job.completedChunks} / {job.totalChunks} chunks
+                        {(job.retryCount ?? 0) > 0 ? ` · ${job.retryCount} retries` : ''}
                       </span>
                       <span className="font-mono">{pct}%</span>
                     </div>
@@ -195,13 +214,18 @@ export const JobsView: React.FC<JobsViewProps> = ({
 
               {/* Progress Bar */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
                   <span>
                     {activeJob.completedChunks} of {activeJob.totalChunks} work units completed
+                    {(activeJob.retryCount ?? 0) > 0 && (
+                      <span className="ml-2 font-mono text-amber-700">
+                        ({activeJob.retryCount} {activeJob.retryCount === 1 ? 'retry' : 'retries'})
+                      </span>
+                    )}
                   </span>
-                  {activeJob.completedAt && activeJob.startedAt && (
+                  {elapsedSeconds !== null && (
                     <span className="font-mono text-slate-700">
-                      Elapsed: {((activeJob.completedAt - activeJob.startedAt) / 1000).toFixed(2)}s
+                      Elapsed: {elapsedSeconds}s
                     </span>
                   )}
                 </div>
@@ -224,6 +248,15 @@ export const JobsView: React.FC<JobsViewProps> = ({
                   />
                 </div>
               </div>
+
+              {activeJob.waitingReason && (
+                <div
+                  role="status"
+                  className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"
+                >
+                  {activeJob.waitingReason}
+                </div>
+              )}
 
               {activeJob.errorMessage && (
                 <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
@@ -282,6 +315,28 @@ export const JobsView: React.FC<JobsViewProps> = ({
                       {activeJob.resultSummary.hashMatch.hash}
                     </div>
                   )}
+
+                  {activeJob.resultSummary.matmulSummary?.deviceGflops &&
+                    activeJob.resultSummary.matmulSummary.deviceGflops.length > 0 && (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                        <div className="text-xs font-medium text-slate-700">
+                          Per-Device WebGPU Throughput ({activeJob.resultSummary.matmulSummary.wallSeconds.toFixed(2)}s wall)
+                        </div>
+                        <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          {activeJob.resultSummary.matmulSummary.deviceGflops.map((dg) => (
+                            <div
+                              key={dg.nodeId}
+                              className="flex items-center justify-between rounded-md bg-white px-3 py-2 text-xs border border-slate-200"
+                            >
+                              <span className="font-medium text-slate-900 truncate">{dg.nodeName}</span>
+                              <span className="font-mono text-slate-700 tabular-nums shrink-0 ml-2">
+                                {dg.gflops.toFixed(2)} GFLOPS · {dg.rows} rows
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                 </div>
               )}
 

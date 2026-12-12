@@ -1,4 +1,4 @@
-import type { ComputeProgramPreset } from './types';
+import type { ComputeProgramPreset } from './types.ts';
 
 export const PROGRAM_PRESETS: ComputeProgramPreset[] = [
   {
@@ -17,11 +17,11 @@ export const PROGRAM_PRESETS: ComputeProgramPreset[] = [
   {
     kind: 'prime-sieve',
     title: 'Distributed Prime Search',
-    subtitle: 'Number Theory Range Partition',
+    subtitle: 'Segmented Sieve Partition',
     description:
-      'Splits an integer range across every active device in the cluster to count all prime numbers and isolate the highest primes.',
+      'Splits an integer range across every active device in the cluster using a segmented sieve to count all primes and isolate the highest primes.',
     fields: [
-      { key: 'rangeStart', label: 'Range Start', type: 'number', min: 2, max: 10_000_000, step: 1000, defaultValue: 2 },
+      { key: 'rangeStart', label: 'Range Start', type: 'number', min: 2, max: 14_999_000, step: 1000, defaultValue: 2 },
       { key: 'rangeEnd', label: 'Range End', type: 'number', min: 10_000, max: 15_000_000, step: 100_000, defaultValue: 1_500_000 },
       { key: 'chunks', label: 'Work Units', type: 'number', min: 8, max: 120, step: 4, defaultValue: 32 },
     ],
@@ -51,11 +51,35 @@ export const PROGRAM_PRESETS: ComputeProgramPreset[] = [
     ],
   },
   {
+    kind: 'webgpu-matmul',
+    title: 'WebGPU Matrix Multiply',
+    subtitle: 'GPU Compute Kernel (FP32)',
+    description:
+      'Multiplies two deterministic N×N FP32 matrices partitioned into row blocks on WebGPU-capable devices using WGSL compute shaders.',
+    fields: [
+      {
+        key: 'N',
+        label: 'Matrix Size (N × N)',
+        type: 'number',
+        min: 512,
+        max: 2048,
+        step: 512,
+        defaultValue: 512,
+        options: [
+          { label: '512 × 512', value: 512 },
+          { label: '1024 × 1024', value: 1024 },
+          { label: '2048 × 2048', value: 2048 },
+        ],
+      },
+      { key: 'chunks', label: 'Row-Block Chunks', type: 'number', min: 4, max: 64, step: 4, defaultValue: 16 },
+    ],
+  },
+  {
     kind: 'custom-js',
     title: 'Custom JavaScript Map-Reduce',
-    subtitle: 'Sandboxed Worker Kernel',
+    subtitle: 'Opt-In Worker Kernel',
     description:
-      'Write a JavaScript mapChunk(chunkIndex, totalChunks, params) function that runs inside isolated Web Workers on each connected device.',
+      'Write a synchronous mapChunk(chunkIndex, totalChunks, params) function that runs inside isolated Web Workers on devices that opt in to custom code.',
     fields: [
       { key: 'chunks', label: 'Work Units', type: 'number', min: 4, max: 64, step: 4, defaultValue: 16 },
       { key: 'iterations', label: 'Iterations / Chunk', type: 'number', min: 10_000, max: 2_000_000, step: 50_000, defaultValue: 250_000 },
@@ -63,8 +87,8 @@ export const PROGRAM_PRESETS: ComputeProgramPreset[] = [
   },
 ];
 
-export const DEFAULT_CUSTOM_JS_CODE = `// Runs in isolated Web Workers across your Chromebook & Android devices.
-// Must define mapChunk(chunkIndex, totalChunks, params) returning a JSON-serializable value.
+export const DEFAULT_CUSTOM_JS_CODE = `// Runs in isolated Web Workers on devices that enable remote custom code.
+// Must define a synchronous mapChunk(chunkIndex, totalChunks, params) returning a JSON-serializable value.
 function mapChunk(chunkIndex, totalChunks, params) {
   const iterations = Number(params.iterations) || 250000;
   let sum = 0;
@@ -75,6 +99,25 @@ function mapChunk(chunkIndex, totalChunks, params) {
   }
   return { partialBaselSum: sum, termsProcessed: iterations };
 }`;
+
+export function uint8ToBase64(bytes: Uint8Array | Uint8ClampedArray): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(''));
+}
+
+export function base64ToUint8(b64: string): Uint8ClampedArray {
+  const binary = atob(b64);
+  const out = new Uint8ClampedArray(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
 
 export function isPrime(n: number): boolean {
   if (n < 2) return false;
@@ -87,26 +130,81 @@ export function isPrime(n: number): boolean {
   return true;
 }
 
+function sieveBasePrimes(limit: number): Int32Array {
+  if (limit < 2) return new Int32Array(0);
+  const isPrimeArr = new Uint8Array(limit + 1);
+  isPrimeArr.fill(1);
+  isPrimeArr[0] = 0;
+  isPrimeArr[1] = 0;
+  const root = Math.floor(Math.sqrt(limit));
+  for (let p = 2; p <= root; p++) {
+    if (isPrimeArr[p]) {
+      for (let m = p * p; m <= limit; m += p) {
+        isPrimeArr[m] = 0;
+      }
+    }
+  }
+  let primeCount = 0;
+  for (let i = 2; i <= limit; i++) {
+    if (isPrimeArr[i]) primeCount++;
+  }
+  const primes = new Int32Array(primeCount);
+  let idx = 0;
+  for (let i = 2; i <= limit; i++) {
+    if (isPrimeArr[i]) primes[idx++] = i;
+  }
+  return primes;
+}
+
 export function executePrimeChunk(
   start: number,
   end: number,
 ): { count: number; largestPrimes: number[] } {
   const safeStart = Math.max(2, Math.floor(start));
   const safeEnd = Math.floor(end);
+  if (!Number.isFinite(safeStart) || !Number.isFinite(safeEnd) || safeEnd < safeStart) {
+    return { count: 0, largestPrimes: [] };
+  }
+
+  const limit = Math.floor(Math.sqrt(safeEnd));
+  const basePrimes = sieveBasePrimes(limit);
+  const segmentSize = 65_536;
+  const segment = new Uint8Array(segmentSize);
+
   let count = 0;
   const largestPrimes: number[] = [];
 
-  for (let n = safeStart; n <= safeEnd; n++) {
-    if (isPrime(n)) {
-      count++;
-      if (largestPrimes.length < 5) {
-        largestPrimes.push(n);
-      } else {
-        largestPrimes.shift();
-        largestPrimes.push(n);
+  for (let low = safeStart; low <= safeEnd; low += segmentSize) {
+    const high = Math.min(safeEnd, low + segmentSize - 1);
+    const len = high - low + 1;
+    segment.fill(1, 0, len);
+
+    for (let i = 0; i < basePrimes.length; i++) {
+      const p = basePrimes[i];
+      let firstMultiple = Math.floor((low + p - 1) / p) * p;
+      const pSq = p * p;
+      if (firstMultiple < pSq) {
+        firstMultiple = pSq;
+      }
+      for (let m = firstMultiple; m <= high; m += p) {
+        segment[m - low] = 0;
+      }
+    }
+
+    for (let j = 0; j < len; j++) {
+      if (segment[j]) {
+        const val = low + j;
+        count++;
+        if (largestPrimes.length < 5) {
+          largestPrimes.push(val);
+        } else {
+          largestPrimes.shift();
+          largestPrimes.push(val);
+        }
       }
     }
   }
+
   return { count, largestPrimes };
 }
 
@@ -155,13 +253,13 @@ export function executeMandelbrotTile(
   tileRow: number;
   pxWidth: number;
   pxHeight: number;
-  rgba: number[];
+  rgba: Uint8ClampedArray;
 } {
   const startX = tileCol * tileSize;
   const startY = tileRow * tileSize;
-  const pxWidth = Math.min(tileSize, width - startX);
-  const pxHeight = Math.min(tileSize, height - startY);
-  const rgba: number[] = new Array(pxWidth * pxHeight * 4);
+  const pxWidth = Math.max(1, Math.min(tileSize, width - startX));
+  const pxHeight = Math.max(1, Math.min(tileSize, height - startY));
+  const rgba = new Uint8ClampedArray(pxWidth * pxHeight * 4);
 
   const scale = 3.2 / (zoom * Math.min(width, height));
   const halfW = width * 0.5;
@@ -204,7 +302,7 @@ export function executeMandelbrotTile(
   return { tileCol, tileRow, pxWidth, pxHeight, rgba };
 }
 
-// Pure deterministic SHA-256 implementation for both Web Workers & Node tests
+// Pure deterministic allocation-free SHA-256 implementation for Web Workers & Node tests
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -216,16 +314,38 @@ const SHA256_K = new Uint32Array([
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
-export function sha256Hex(ascii: string): string {
-  const bytes = new TextEncoder().encode(ascii);
-  const bitLen = bytes.length * 8;
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(bytes);
-  padded[bytes.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+const SHA256_ENCODER = new TextEncoder();
+const SHA256_W = new Uint32Array(64);
+let shaScratchBuf = new Uint8Array(256);
+let shaScratchView = new DataView(shaScratchBuf.buffer);
+const HEX_TABLE: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
+function wordToHex(val: number): string {
+  return (
+    HEX_TABLE[(val >>> 24) & 0xff] +
+    HEX_TABLE[(val >>> 16) & 0xff] +
+    HEX_TABLE[(val >>> 8) & 0xff] +
+    HEX_TABLE[val & 0xff]
+  );
+}
+
+export function sha256Hex(input: string): string {
+  const maxUtf8Bytes = input.length * 3 + 9;
+  const maxPadded = Math.ceil(maxUtf8Bytes / 64) * 64;
+  if (maxPadded > shaScratchBuf.length) {
+    shaScratchBuf = new Uint8Array(maxPadded);
+    shaScratchView = new DataView(shaScratchBuf.buffer);
+  }
+
+  const encoded = SHA256_ENCODER.encodeInto(input, shaScratchBuf);
+  const byteLen = encoded.written;
+  const paddedLen = Math.ceil((byteLen + 9) / 64) * 64;
+  shaScratchBuf.fill(0, byteLen, paddedLen);
+  shaScratchBuf[byteLen] = 0x80;
+
+  const bitLen = byteLen * 8;
+  shaScratchView.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  shaScratchView.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
 
   let h0 = 0x6a09e667;
   let h1 = 0xbb67ae85;
@@ -236,22 +356,16 @@ export function sha256Hex(ascii: string): string {
   let h6 = 0x1f83d9ab;
   let h7 = 0x5be0cd19;
 
-  const w = new Uint32Array(64);
-
   for (let offset = 0; offset < paddedLen; offset += 64) {
     for (let i = 0; i < 16; i++) {
-      w[i] = view.getUint32(offset + i * 4, false);
+      SHA256_W[i] = shaScratchView.getUint32(offset + i * 4, false);
     }
     for (let i = 16; i < 64; i++) {
-      const s0 =
-        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
-        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
-        (w[i - 15] >>> 3);
-      const s1 =
-        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
-        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
-        (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      const w15 = SHA256_W[i - 15];
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+      const w2 = SHA256_W[i - 2];
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+      SHA256_W[i] = (SHA256_W[i - 16] + s0 + SHA256_W[i - 7] + s1) >>> 0;
     }
 
     let a = h0;
@@ -266,7 +380,7 @@ export function sha256Hex(ascii: string): string {
     for (let i = 0; i < 64; i++) {
       const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
       const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const temp1 = (h + S1 + ch + SHA256_K[i] + SHA256_W[i]) >>> 0;
       const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
       const maj = (a & b) ^ (a & c) ^ (b & c);
       const temp2 = (S0 + maj) >>> 0;
@@ -291,9 +405,16 @@ export function sha256Hex(ascii: string): string {
     h7 = (h7 + h) >>> 0;
   }
 
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((val) => val.toString(16).padStart(8, '0'))
-    .join('');
+  return (
+    wordToHex(h0) +
+    wordToHex(h1) +
+    wordToHex(h2) +
+    wordToHex(h3) +
+    wordToHex(h4) +
+    wordToHex(h5) +
+    wordToHex(h6) +
+    wordToHex(h7)
+  );
 }
 
 export function executeHashSearchChunk(
@@ -313,3 +434,79 @@ export function executeHashSearchChunk(
   }
   return { found: false, checked };
 }
+
+export function deterministicMatrixValue(
+  seed: number,
+  row: number,
+  col: number,
+  matrixTag: 0 | 1,
+): number {
+  let h =
+    (seed ^
+      Math.imul(row + 1, 0x9e3779b1) ^
+      Math.imul(col + 1, 0x85ebca6b) ^
+      (matrixTag === 1 ? 0xc2b2ae35 : 0)) >>>
+    0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  // Exact binary multiples of 1/16 in [-0.9375, +0.9375] (lossless in FP32 and zero-centered)
+  return ((h & 15) - 7.5) * 0.125;
+}
+
+export function fillMatmulMatrixA(
+  N: number,
+  rowStart: number,
+  rowEnd: number,
+  seed: number,
+): Float32Array {
+  const rows = Math.max(0, rowEnd - rowStart);
+  const a = new Float32Array(rows * N);
+  for (let r = 0; r < rows; r++) {
+    const globalRow = rowStart + r;
+    const rowOffset = r * N;
+    for (let col = 0; col < N; col++) {
+      a[rowOffset + col] = deterministicMatrixValue(seed, globalRow, col, 0);
+    }
+  }
+  return a;
+}
+
+export function fillMatmulMatrixB(N: number, seed: number): Float32Array {
+  const b = new Float32Array(N * N);
+  for (let row = 0; row < N; row++) {
+    const rowOffset = row * N;
+    for (let col = 0; col < N; col++) {
+      b[rowOffset + col] = deterministicMatrixValue(seed, row, col, 1);
+    }
+  }
+  return b;
+}
+
+export function cpuReferenceMatmulChunk(
+  N: number,
+  rowStart: number,
+  rowEnd: number,
+  seed: number,
+): { checksum: number; rowStart: number; rowEnd: number; rows: number } {
+  const rows = Math.max(0, rowEnd - rowStart);
+  const a = fillMatmulMatrixA(N, rowStart, rowEnd, seed);
+  const b = fillMatmulMatrixB(N, seed);
+  let checksum = 0;
+
+  for (let r = 0; r < rows; r++) {
+    const aRowOffset = r * N;
+    for (let col = 0; col < N; col++) {
+      let sum = 0;
+      for (let k = 0; k < N; k++) {
+        sum = Math.fround(sum + Math.fround(a[aRowOffset + k] * b[k * N + col]));
+      }
+      checksum += sum;
+    }
+  }
+
+  return { checksum, rowStart, rowEnd, rows };
+}
+

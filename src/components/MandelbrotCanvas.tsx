@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { MandelbrotTileEvent } from '../shared/types';
+import { base64ToUint8 } from '../shared/kernels.ts';
+import type { MandelbrotTileEvent } from '../shared/types.ts';
 
 interface MandelbrotCanvasProps {
   jobId: string;
@@ -70,21 +71,36 @@ export const MandelbrotCanvas: React.FC<MandelbrotCanvasProps> = ({
     for (const tile of tiles) {
       const key = `${tile.tileCol}:${tile.tileRow}`;
       if (drawnKeysRef.current.has(key)) continue;
-      drawnKeysRef.current.add(key);
 
-      const imgData = ctx.createImageData(tile.pxWidth, tile.pxHeight);
-      imgData.data.set(tile.rgba);
-      const x = tile.tileCol * tileSize;
-      const y = tile.tileRow * tileSize;
-      ctx.putImageData(imgData, x, y);
-
-      if (showOwnership) {
-        const entry = nodeColorMap.get(tile.nodeId);
-        if (entry) {
-          ctx.strokeStyle = entry.color;
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(x + 0.75, y + 0.75, tile.pxWidth - 1.5, tile.pxHeight - 1.5);
+      try {
+        const expectedLen = tile.pxWidth * tile.pxHeight * 4;
+        const pixels = tile.rgbaBase64
+          ? base64ToUint8(tile.rgbaBase64)
+          : tile.rgba
+            ? new Uint8ClampedArray(tile.rgba)
+            : null;
+        if (!pixels || pixels.length !== expectedLen) {
+          continue;
         }
+
+        const imgData = ctx.createImageData(tile.pxWidth, tile.pxHeight);
+        imgData.data.set(pixels);
+        const x = tile.tileCol * tileSize;
+        const y = tile.tileRow * tileSize;
+        ctx.putImageData(imgData, x, y);
+
+        if (showOwnership) {
+          const entry = nodeColorMap.get(tile.nodeId);
+          if (entry) {
+            ctx.strokeStyle = entry.color;
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(x + 0.75, y + 0.75, tile.pxWidth - 1.5, tile.pxHeight - 1.5);
+          }
+        }
+
+        drawnKeysRef.current.add(key);
+      } catch {
+        // Ignore malformed tile without marking it drawn
       }
     }
   }, [height, jobId, nodeColorMap, showOwnership, tileSize, tiles, width]);
